@@ -855,7 +855,8 @@ impl super::TermWindow {
                     && mouse_y <= element.bounds.max_y()
             }
             None => false,
-        } && matches!(self.current_mouse_capture, None | Some(MouseCapture::UI));
+        } && !self.hover_suppressed
+            && matches!(self.current_mouse_capture, None | Some(MouseCapture::UI));
         let colors = match &element.hover_colors {
             Some(hc) if hovering => hc,
             _ => &element.colors,

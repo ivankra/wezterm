@@ -12,7 +12,8 @@ Sets the style of the tab bar when
 * `"Default"` - tabs sized to their titles.
 * `"Gnome"` - tabs in the style of GNOME's libadwaita: tabs of equal width
   fill the bar, with centered titles, a close button on the active tab and
-  on hover, and the new tab button on the left.
+  on hover, and the new tab button on the left. The window can be dragged
+  by its tabs.
 
 ```lua
 config.fancy_tab_bar_style = 'Gnome'
