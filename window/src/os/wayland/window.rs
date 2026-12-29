@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::shadow::Shadow;
 use anyhow::{anyhow, bail};
 use async_io::Timer;
 use async_trait::async_trait;
@@ -275,6 +276,21 @@ impl WaylandWindow {
             _ => true,
         };
         window_frame.set_hidden(hidden);
+        // Without a frame, draw the shadow GTK draws around its windows
+        let shadow = if decor_mode.is_none() {
+            let wayland_state = &conn.wayland_state.borrow();
+            Shadow::new(
+                &surface,
+                &wayland_state.compositor,
+                &wayland_state.subcompositor,
+                &wayland_state.shm,
+                &qh,
+            )
+            .map_err(|err| log::error!("window shadow: {err:#}"))
+            .ok()
+        } else {
+            None
+        };
         if !hidden {
             window_frame.resize(
                 NonZeroU32::new(dimensions.pixel_width as u32)
@@ -315,6 +331,9 @@ impl WaylandWindow {
             mouse_buttons: MouseButtons::NONE,
             resize_edge: None,
             drag_from: None,
+            shadow,
+            shadow_allowed: false,
+            focused: false,
 
             modifiers: Modifiers::NONE,
             leds: KeyboardLedStatus::empty(),
@@ -603,6 +622,11 @@ pub struct WaylandWindowInner {
     resize_edge: Option<XdgResizeEdge>,
     /// Where the left press that may drag the window went down
     drag_from: Option<Point>,
+    /// Drawn when the window has no frame
+    shadow: Option<Shadow>,
+    /// The compositor left decorations to us, and the window is floating
+    shadow_allowed: bool,
+    focused: bool,
     modifiers: Modifiers,
     leds: KeyboardLedStatus,
     pub(super) key_repeat: Option<(u32, Arc<Mutex<KeyRepeatState>>)>,
@@ -912,6 +936,17 @@ impl WaylandWindowInner {
             self.window_frame.update_state(window_config.state);
             self.window_frame
                 .update_wm_capabilities(window_config.capabilities);
+            self.shadow_allowed = window_config.decoration_mode == DecorationMode::Client
+                && !window_config.state.intersects(
+                    SCTKWindowState::MAXIMIZED
+                        | SCTKWindowState::FULLSCREEN
+                        | SCTKWindowState::TILED,
+                );
+            // A sized configure below repaints, and so commits the shadow;
+            // without one, ask for a repaint
+            if pending.configure.is_none() && self.update_shadow() {
+                self.invalidate();
+            }
         }
 
         if let Some((mut w, mut h)) = pending.configure.take() {
@@ -1025,6 +1060,7 @@ impl WaylandWindowInner {
                     }
                     self.update_window_background_blur();
                 }
+                self.update_shadow();
                 self.do_paint().unwrap();
             }
         }
@@ -1215,6 +1251,30 @@ impl WaylandWindowInner {
         self.key_repeat.take();
         self.events.dispatch(WindowEvent::FocusChanged(focused));
         self.text_cursor.take();
+        self.focused = focused;
+        // Committed by the repaint that FocusChanged leads to; painting
+        // here would borrow the event queue while it dispatches this.
+        self.update_shadow();
+    }
+
+    /// Shows or hides the shadow; the next commit of the window applies it.
+    /// Returns whether anything changed.
+    fn update_shadow(&mut self) -> bool {
+        let (Some(window), Some(shadow)) = (self.window.as_ref(), self.shadow.as_mut()) else {
+            return false;
+        };
+        if !self.shadow_allowed {
+            return shadow.hide();
+        }
+        let scale = SurfaceUserData::from_wl(window.wl_surface())
+            .surface_data
+            .scale_factor();
+        shadow.show(
+            self.dimensions.pixel_width as i32 / scale,
+            self.dimensions.pixel_height as i32 / scale,
+            scale,
+            self.focused,
+        )
     }
 
     pub(crate) fn appearance_changed(&mut self, appearance: Appearance) {
