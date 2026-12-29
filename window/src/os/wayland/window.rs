@@ -39,6 +39,7 @@ use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_keyboard::{Event as WlKeyboardEvent, KeyState};
 use wayland_client::protocol::wl_pointer::{ButtonState, WlPointer};
 use wayland_client::protocol::wl_region::WlRegion;
+use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection as WConnection, Dispatch, Proxy, QueueHandle};
 use wayland_egl::{is_available as egl_is_available, WlEglSurface};
@@ -312,6 +313,7 @@ impl WaylandWindow {
             window_state: WindowState::default(),
             last_mouse_coords: Point::new(0, 0),
             mouse_buttons: MouseButtons::NONE,
+            drag_from: None,
 
             modifiers: Modifiers::NONE,
             leds: KeyboardLedStatus::empty(),
@@ -515,6 +517,13 @@ impl WindowOps for WaylandWindow {
         WaylandConnection::with_window_inner(self.0, move |inner| Ok(inner.maximize()));
     }
 
+    fn request_drag_move(&self) {
+        WaylandConnection::with_window_inner(self.0, move |inner| {
+            inner.request_drag_move();
+            Ok(())
+        });
+    }
+
     fn restore(&self) {
         WaylandConnection::with_window_inner(self.0, move |inner| Ok(inner.restore()));
     }
@@ -589,6 +598,8 @@ pub struct WaylandWindowInner {
     window_state: WindowState,
     last_mouse_coords: Point,
     mouse_buttons: MouseButtons,
+    /// Where the left press that may drag the window went down
+    drag_from: Option<Point>,
     modifiers: Modifiers,
     leds: KeyboardLedStatus,
     pub(super) key_repeat: Option<(u32, Arc<Mutex<KeyRepeatState>>)>,
@@ -611,6 +622,10 @@ pub struct WaylandWindowInner {
     gl_state: Option<Rc<glium::backend::Context>>,
     ext_background_effect_surface: Option<ExtBackgroundEffectSurfaceV1>,
 }
+
+/// How far the pointer moves before a press on the title bar drags, as
+/// GTK's default drag threshold, in surface pixels
+const DRAG_THRESHOLD: i32 = 8;
 
 impl WaylandWindowInner {
     fn close(&mut self) {
@@ -735,10 +750,19 @@ impl WaylandWindowInner {
                 modifiers: self.modifiers,
             };
             self.events.dispatch(WindowEvent::MouseEvent(event));
+            self.maybe_start_drag_move();
             self.refresh_frame();
         }
 
         while let Some((button, state)) = PendingMouse::next_button(&pending_mouse) {
+            if button == MousePress::Left && state == ButtonState::Released {
+                // The app didn't see the press: it started a move, which
+                // ends in the compositor
+                if !self.mouse_buttons.contains(MouseButtons::LEFT) {
+                    continue;
+                }
+                self.drag_from = None;
+            }
             let button_mask = match button {
                 MousePress::Left => MouseButtons::LEFT,
                 MousePress::Right => MouseButtons::RIGHT,
@@ -1247,6 +1271,60 @@ impl WaylandWindowInner {
             FrameAction::Move => self.window.as_ref().unwrap().move_(seat, serial),
             _ => log::warn!("unhandled FrameAction: {:?}", action),
         }
+    }
+
+    /// The window, seat and serial of the pointer button press under way, for
+    /// the compositor to move or resize the window by: the serial of the
+    /// latest pointer event with one is the press
+    fn with_pointer_press(&self, f: impl FnOnce(&XdgWindow, &WlSeat, u32)) {
+        let conn = WaylandConnection::get().unwrap().wayland();
+        let state = conn.wayland_state.borrow();
+        let (Some(window), Some(pointer)) = (self.window.as_ref(), state.pointer.as_ref()) else {
+            return;
+        };
+        let data = pointer.pointer().data::<PointerUserData>().unwrap();
+        let serial = data.state.lock().unwrap().serial;
+        f(window, data.pdata.seat(), serial);
+    }
+
+    /// The integrated title bar's drag: let the compositor move the window
+    /// once the pointer moves far enough with the button press under way.
+    /// Starting at the press would hand the click to the compositor's grab,
+    /// and with it the double click that maximizes.
+    fn request_drag_move(&mut self) {
+        if self.mouse_buttons.contains(MouseButtons::LEFT) {
+            self.drag_from = Some(self.last_mouse_coords);
+        }
+    }
+
+    fn maybe_start_drag_move(&mut self) {
+        let Some(from) = self.drag_from else {
+            return;
+        };
+        let threshold = self.surface_to_pixels(DRAG_THRESHOLD) as isize;
+        let (dx, dy) = (
+            self.last_mouse_coords.x - from.x,
+            self.last_mouse_coords.y - from.y,
+        );
+        if dx * dx + dy * dy < threshold * threshold {
+            return;
+        }
+        self.drag_from = None;
+        self.with_pointer_press(|window, seat, serial| window.move_(seat, serial));
+        // The compositor's grab takes the release: end the press for the
+        // app now, as X11 does
+        self.mouse_buttons -= MouseButtons::LEFT;
+        let event = MouseEvent {
+            kind: MouseEventKind::Release(MousePress::Left),
+            coords: self.last_mouse_coords,
+            screen_coords: ScreenPoint::new(
+                self.last_mouse_coords.x + self.dimensions.pixel_width as isize,
+                self.last_mouse_coords.y + self.dimensions.pixel_height as isize,
+            ),
+            mouse_buttons: self.mouse_buttons,
+            modifiers: self.modifiers,
+        };
+        self.events.dispatch(WindowEvent::MouseEvent(event));
     }
 
     fn maximize(&mut self) {
