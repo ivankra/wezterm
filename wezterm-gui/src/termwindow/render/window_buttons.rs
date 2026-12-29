@@ -139,7 +139,7 @@ mod windows {
     }
 }
 
-mod gnome {
+pub mod gnome {
     use super::*;
 
     pub const CLOSE: &[Poly] = &[Poly {

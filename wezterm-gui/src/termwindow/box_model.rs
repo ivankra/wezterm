@@ -240,6 +240,8 @@ pub struct Element {
     pub max_width: Option<Dimension>,
     pub min_width: Option<Dimension>,
     pub min_height: Option<Dimension>,
+    /// Only render this element while the mouse is over its parent
+    pub only_on_parent_hover: bool,
 }
 
 impl Element {
@@ -263,6 +265,7 @@ impl Element {
             max_width: None,
             min_width: None,
             min_height: None,
+            only_on_parent_hover: false,
         }
     }
 
@@ -379,6 +382,11 @@ impl Element {
         self
     }
 
+    pub fn only_on_parent_hover(mut self, only: bool) -> Self {
+        self.only_on_parent_hover = only;
+        self
+    }
+
     pub fn min_width(mut self, width: Option<Dimension>) -> Self {
         self.min_width = width;
         self
@@ -423,6 +431,7 @@ pub struct ComputedElement {
     /// The outer bounds of the content
     pub content_rect: RectF,
     pub baseline: f32,
+    pub only_on_parent_hover: bool,
 
     pub content: ComputedElementContent,
 }
@@ -682,6 +691,7 @@ impl super::TermWindow {
                     border_rect: rects.border_rect,
                     padding: rects.padding,
                     content_rect: rects.content_rect,
+                    only_on_parent_hover: element.only_on_parent_hover,
                     content: ComputedElementContent::Text(computed_cells),
                 })
             }
@@ -795,6 +805,7 @@ impl super::TermWindow {
                     border_rect: rects.border_rect,
                     padding: rects.padding,
                     content_rect: rects.content_rect,
+                    only_on_parent_hover: element.only_on_parent_hover,
                     content: ComputedElementContent::Children(computed_kids),
                 })
             }
@@ -815,6 +826,7 @@ impl super::TermWindow {
                     border_rect: rects.border_rect,
                     padding: rects.padding,
                     content_rect: rects.content_rect,
+                    only_on_parent_hover: element.only_on_parent_hover,
                     content: ComputedElementContent::Poly {
                         poly,
                         line_width: *line_width,
@@ -833,27 +845,20 @@ impl super::TermWindow {
         let layer = gl_state.layer_for_zindex(element.zindex)?;
         let mut layers = layer.quad_allocator();
 
-        let colors = match &element.hover_colors {
-            Some(hc) => {
-                let hovering =
-                    match &self.current_mouse_event {
-                        Some(event) => {
-                            let mouse_x = event.coords.x as f32;
-                            let mouse_y = event.coords.y as f32;
-                            mouse_x >= element.bounds.min_x()
-                                && mouse_x <= element.bounds.max_x()
-                                && mouse_y >= element.bounds.min_y()
-                                && mouse_y <= element.bounds.max_y()
-                        }
-                        None => false,
-                    } && matches!(self.current_mouse_capture, None | Some(MouseCapture::UI));
-                if hovering {
-                    hc
-                } else {
-                    &element.colors
-                }
+        let hovering = match &self.current_mouse_event {
+            Some(event) => {
+                let mouse_x = event.coords.x as f32;
+                let mouse_y = event.coords.y as f32;
+                mouse_x >= element.bounds.min_x()
+                    && mouse_x <= element.bounds.max_x()
+                    && mouse_y >= element.bounds.min_y()
+                    && mouse_y <= element.bounds.max_y()
             }
-            None => &element.colors,
+            None => false,
+        } && matches!(self.current_mouse_capture, None | Some(MouseCapture::UI));
+        let colors = match &element.hover_colors {
+            Some(hc) if hovering => hc,
+            _ => &element.colors,
         };
 
         self.render_element_background(element, colors, &mut layers, inherited_colors)?;
@@ -924,6 +929,9 @@ impl super::TermWindow {
                 drop(layers);
 
                 for kid in kids {
+                    if kid.only_on_parent_hover && !hovering {
+                        continue;
+                    }
                     self.render_element(kid, gl_state, Some(colors))?;
                 }
             }

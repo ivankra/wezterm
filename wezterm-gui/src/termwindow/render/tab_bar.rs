@@ -113,7 +113,13 @@ impl crate::TermWindow {
     ) -> anyhow::Result<f32> {
         if config.use_fancy_tab_bar {
             let font = fontconfig.title_font()?;
-            Ok((font.metrics().cell_height.get() as f32 * 1.75).ceil())
+            let height = (font.metrics().cell_height.get() as f32 * 1.75).ceil();
+            if config.fancy_tab_bar_style == config::FancyTabBarStyle::Gnome {
+                let dpi = fontconfig.get_dpi() as f32;
+                Ok(height.max(super::gnome_tab_bar::bar_height(dpi)))
+            } else {
+                Ok(height)
+            }
         } else {
             Ok(render_metrics.cell_size.height as f32)
         }

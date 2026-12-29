@@ -172,6 +172,8 @@ As features stabilize some brief notes about them will accumulate here.
   search matching. Thanks to @mrdziuban! #7385
 * The line editor used by prompt overlays and the debug overlay now supports
   `CTRL-u` to kill back to the start of the line. Thanks to @bew! #8013
+* [fancy_tab_bar_style](config/lua/config/fancy_tab_bar_style.md) = `"Gnome"`
+  renders the fancy tab bar in the style of GNOME's libadwaita.
 
 #### Fixed
 * Multiplexer: the mouse wheel was not mapped to cursor up/down keys in the
