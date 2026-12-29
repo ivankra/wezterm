@@ -313,6 +313,7 @@ impl WaylandWindow {
             window_state: WindowState::default(),
             last_mouse_coords: Point::new(0, 0),
             mouse_buttons: MouseButtons::NONE,
+            resize_edge: None,
             drag_from: None,
 
             modifiers: Modifiers::NONE,
@@ -598,6 +599,8 @@ pub struct WaylandWindowInner {
     window_state: WindowState,
     last_mouse_coords: Point,
     mouse_buttons: MouseButtons,
+    /// Edge under the pointer that resizes the window, when we draw no frame
+    resize_edge: Option<XdgResizeEdge>,
     /// Where the left press that may drag the window went down
     drag_from: Option<Point>,
     modifiers: Modifiers,
@@ -626,6 +629,25 @@ pub struct WaylandWindowInner {
 /// How far the pointer moves before a press on the title bar drags, as
 /// GTK's default drag threshold, in surface pixels
 const DRAG_THRESHOLD: i32 = 8;
+
+/// Without a frame, the band along the window's edges that resizes it, in
+/// surface (logical) pixels; corners take this much of each edge
+const RESIZE_BORDER: f64 = 6.;
+const RESIZE_CORNER: f64 = 16.;
+
+fn resize_edge_cursor(edge: XdgResizeEdge) -> CursorIcon {
+    match edge {
+        XdgResizeEdge::Top => CursorIcon::NResize,
+        XdgResizeEdge::Bottom => CursorIcon::SResize,
+        XdgResizeEdge::Left => CursorIcon::WResize,
+        XdgResizeEdge::Right => CursorIcon::EResize,
+        XdgResizeEdge::TopLeft => CursorIcon::NwResize,
+        XdgResizeEdge::TopRight => CursorIcon::NeResize,
+        XdgResizeEdge::BottomLeft => CursorIcon::SwResize,
+        XdgResizeEdge::BottomRight => CursorIcon::SeResize,
+        _ => CursorIcon::Default,
+    }
+}
 
 impl WaylandWindowInner {
     fn close(&mut self) {
@@ -739,29 +761,55 @@ impl WaylandWindowInner {
                 self.surface_to_pixels(y as i32) as isize,
             );
             self.last_mouse_coords = coords;
-            let event = MouseEvent {
-                kind: MouseEventKind::Move,
-                coords,
-                screen_coords: ScreenPoint::new(
-                    coords.x + self.dimensions.pixel_width as isize,
-                    coords.y + self.dimensions.pixel_height as isize,
-                ),
-                mouse_buttons: self.mouse_buttons,
-                modifiers: self.modifiers,
-            };
-            self.events.dispatch(WindowEvent::MouseEvent(event));
-            self.maybe_start_drag_move();
+            // Over a resize edge, show its cursor and keep the move from the
+            // app, so that it doesn't set a cursor of its own
+            let was_on_edge = self.resize_edge.is_some();
+            self.resize_edge = self.resize_edge_at(x, y);
+            if let Some(edge) = self.resize_edge {
+                self.apply_cursor(Some(resize_edge_cursor(edge)));
+                // To the app, the pointer has left: clear its hover state,
+                // which no Move reaches to update while on the edge
+                if !was_on_edge {
+                    self.events.dispatch(WindowEvent::MouseLeave);
+                }
+            } else {
+                let event = MouseEvent {
+                    kind: MouseEventKind::Move,
+                    coords,
+                    screen_coords: ScreenPoint::new(
+                        coords.x + self.dimensions.pixel_width as isize,
+                        coords.y + self.dimensions.pixel_height as isize,
+                    ),
+                    mouse_buttons: self.mouse_buttons,
+                    modifiers: self.modifiers,
+                };
+                self.events.dispatch(WindowEvent::MouseEvent(event));
+                self.maybe_start_drag_move();
+            }
             self.refresh_frame();
         }
 
         while let Some((button, state)) = PendingMouse::next_button(&pending_mouse) {
-            if button == MousePress::Left && state == ButtonState::Released {
-                // The app didn't see the press: it started a move, which
-                // ends in the compositor
-                if !self.mouse_buttons.contains(MouseButtons::LEFT) {
-                    continue;
+            // A left press on a resize edge resizes the window instead of
+            // reaching the app, and so does its release
+            if button == MousePress::Left {
+                match (state, self.resize_edge) {
+                    (ButtonState::Pressed, Some(edge)) => {
+                        self.start_resize(edge);
+                        continue;
+                    }
+                    // The app didn't see the press: it started a resize or
+                    // a move, which ends in the compositor
+                    (ButtonState::Released, _)
+                        if !self.mouse_buttons.contains(MouseButtons::LEFT) =>
+                    {
+                        continue;
+                    }
+                    (ButtonState::Released, _) => {
+                        self.drag_from = None;
+                    }
+                    _ => {}
                 }
-                self.drag_from = None;
             }
             let button_mask = match button {
                 MousePress::Left => MouseButtons::LEFT,
@@ -993,6 +1041,14 @@ impl WaylandWindowInner {
     }
 
     fn set_cursor(&mut self, cursor: Option<CursorIcon>) {
+        // The resize edge under the pointer shows its own cursor
+        if self.resize_edge.is_some() {
+            return;
+        }
+        self.apply_cursor(cursor);
+    }
+
+    fn apply_cursor(&mut self, cursor: Option<CursorIcon>) {
         if !PendingMouse::in_window(&self.pending_mouse) {
             return;
         }
@@ -1325,6 +1381,57 @@ impl WaylandWindowInner {
             modifiers: self.modifiers,
         };
         self.events.dispatch(WindowEvent::MouseEvent(event));
+    }
+
+    /// The edge of the window at surface coordinates (x, y) that resizes it,
+    /// if any. Only without a frame of ours (window_decorations without
+    /// TITLE, as with INTEGRATED_BUTTONS) but with RESIZE: the compositor
+    /// then draws no borders to resize by, and neither do we.
+    fn resize_edge_at(&self, x: f64, y: f64) -> Option<XdgResizeEdge> {
+        let decorations = self.config.window_decorations;
+        if decorations.contains(WindowDecorations::TITLE)
+            || !decorations.contains(WindowDecorations::RESIZE)
+            || !self.window_state.can_resize()
+        {
+            return None;
+        }
+        let width = self
+            .dimensions
+            .pixels_to_surface(self.dimensions.pixel_width as i32) as f64;
+        let height = self
+            .dimensions
+            .pixels_to_surface(self.dimensions.pixel_height as i32) as f64;
+
+        let (left, right) = (x < RESIZE_BORDER, x >= width - RESIZE_BORDER);
+        let (top, bottom) = (y < RESIZE_BORDER, y >= height - RESIZE_BORDER);
+        let (near_left, near_right) = (x < RESIZE_CORNER, x >= width - RESIZE_CORNER);
+        let (near_top, near_bottom) = (y < RESIZE_CORNER, y >= height - RESIZE_CORNER);
+
+        Some(if (top && near_left) || (left && near_top) {
+            XdgResizeEdge::TopLeft
+        } else if (top && near_right) || (right && near_top) {
+            XdgResizeEdge::TopRight
+        } else if (bottom && near_left) || (left && near_bottom) {
+            XdgResizeEdge::BottomLeft
+        } else if (bottom && near_right) || (right && near_bottom) {
+            XdgResizeEdge::BottomRight
+        } else if top {
+            XdgResizeEdge::Top
+        } else if bottom {
+            XdgResizeEdge::Bottom
+        } else if left {
+            XdgResizeEdge::Left
+        } else if right {
+            XdgResizeEdge::Right
+        } else {
+            return None;
+        })
+    }
+
+    /// Let the compositor resize the window by `edge`, following the pointer
+    /// from the button press that is under way
+    fn start_resize(&mut self, edge: XdgResizeEdge) {
+        self.with_pointer_press(|window, seat, serial| window.resize(seat, serial, edge));
     }
 
     fn maximize(&mut self) {
