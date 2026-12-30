@@ -683,6 +683,7 @@ impl crate::TermWindow {
             padding: background_rect,
             content_rect,
             baseline: 1.0,
+            only_on_parent_hover: false,
             content: ComputedElementContent::Children(vec![]),
         })
     }

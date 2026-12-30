@@ -66,6 +66,12 @@ impl super::TermWindow {
         };
 
         self.current_mouse_event.replace(event.clone());
+        if self.hover_suppressed
+            && event.kind == WMEK::Move
+            && !event.mouse_buttons.contains(WMB::LEFT)
+        {
+            self.hover_suppressed = false;
+        }
 
         let border = self.get_os_border();
 
@@ -453,6 +459,41 @@ impl super::TermWindow {
         .detach();
     }
 
+    /// Whether Gnome-style tabs are in use: the style only applies to the
+    /// fancy tab bar
+    fn gnome_tabs(&self) -> bool {
+        self.config.use_fancy_tab_bar
+            && self.config.fancy_tab_bar_style == config::FancyTabBarStyle::Gnome
+    }
+
+    /// A left press on the title bar: maximize or restore on a double
+    /// click, and start dragging the window
+    fn title_bar_press(&mut self, event: &MouseEvent, context: &dyn WindowOps) {
+        let maximized = self
+            .window_state
+            .intersects(WindowState::MAXIMIZED | WindowState::FULL_SCREEN);
+        if let Some(ref window) = self.window {
+            if self.config.window_decorations
+                == WindowDecorations::INTEGRATED_BUTTONS | WindowDecorations::RESIZE
+            {
+                if self.last_mouse_click.as_ref().map(|c| c.streak) == Some(2) {
+                    if maximized {
+                        window.restore();
+                    } else {
+                        window.maximize();
+                    }
+                }
+            }
+        }
+        self.hover_suppressed = true;
+        context.invalidate();
+        // Potentially starting a drag by the tab bar
+        if !maximized {
+            self.window_drag_position.replace(event.clone());
+        }
+        context.request_drag_move();
+    }
+
     pub fn mouse_event_tab_bar(
         &mut self,
         item: TabBarItem,
@@ -463,32 +504,17 @@ impl super::TermWindow {
             WMEK::Press(MousePress::Left) => match item {
                 TabBarItem::Tab { tab_idx, .. } => {
                     self.activate_tab(tab_idx as isize).ok();
+                    // Gnome-style tabs fill the bar, leaving next to no
+                    // room to grab it by: drag the window by its tabs
+                    if self.gnome_tabs() {
+                        self.title_bar_press(&event, context);
+                    }
                 }
                 TabBarItem::NewTabButton { .. } => {
                     self.do_new_tab_button_click(MousePress::Left);
                 }
                 TabBarItem::None | TabBarItem::LeftStatus | TabBarItem::RightStatus => {
-                    let maximized = self
-                        .window_state
-                        .intersects(WindowState::MAXIMIZED | WindowState::FULL_SCREEN);
-                    if let Some(ref window) = self.window {
-                        if self.config.window_decorations
-                            == WindowDecorations::INTEGRATED_BUTTONS | WindowDecorations::RESIZE
-                        {
-                            if self.last_mouse_click.as_ref().map(|c| c.streak) == Some(2) {
-                                if maximized {
-                                    window.restore();
-                                } else {
-                                    window.maximize();
-                                }
-                            }
-                        }
-                    }
-                    // Potentially starting a drag by the tab bar
-                    if !maximized {
-                        self.window_drag_position.replace(event.clone());
-                    }
-                    context.request_drag_move();
+                    self.title_bar_press(&event, context);
                 }
                 TabBarItem::WindowButton(button) => {
                     use window::IntegratedTitleButton as Button;
@@ -536,6 +562,9 @@ impl super::TermWindow {
             },
             WMEK::Move => match item {
                 TabBarItem::None | TabBarItem::LeftStatus | TabBarItem::RightStatus => {
+                    context.set_window_drag_position(event.screen_coords);
+                }
+                TabBarItem::Tab { .. } if self.gnome_tabs() => {
                     context.set_window_drag_position(event.screen_coords);
                 }
                 TabBarItem::WindowButton(window::IntegratedTitleButton::Maximize) => {

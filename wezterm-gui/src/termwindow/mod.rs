@@ -403,6 +403,9 @@ pub struct TermWindow {
     is_click_to_focus_window: bool,
     last_mouse_coords: (usize, i64),
     window_drag_position: Option<MouseEvent>,
+    /// A press on the title bar may start a window drag: show no hover
+    /// until the pointer moves with the button up
+    hover_suppressed: bool,
     current_mouse_event: Option<MouseEvent>,
     prev_cursor: PrevCursorPos,
     last_scroll_info: RenderableDimensions,
@@ -721,6 +724,7 @@ impl TermWindow {
             left_status: String::new(),
             last_mouse_coords: (0, -1),
             window_drag_position: None,
+            hover_suppressed: false,
             current_mouse_event: None,
             current_modifier_and_leds: Default::default(),
             prev_cursor: PrevCursorPos::new(),

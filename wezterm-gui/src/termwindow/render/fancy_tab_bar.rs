@@ -56,6 +56,9 @@ impl crate::TermWindow {
     }
 
     pub fn build_fancy_tab_bar(&self, palette: &ColorPalette) -> anyhow::Result<ComputedElement> {
+        if self.config.fancy_tab_bar_style == config::FancyTabBarStyle::Gnome {
+            return self.build_gnome_tab_bar(palette);
+        }
         let tab_bar_height = self.tab_bar_pixel_height()?;
         let font = self.fonts.title_font()?;
         let metrics = RenderMetrics::with_font_metrics(&font.metrics());
@@ -358,6 +361,7 @@ impl crate::TermWindow {
                     &font,
                     &metrics,
                     &self.config,
+                    self.dimensions.dpi,
                 ),
             }
         };

@@ -486,6 +486,11 @@ pub struct Config {
     #[dynamic(default = "default_true")]
     pub use_fancy_tab_bar: bool,
 
+    /// Layout and look of the fancy tab bar: "Default", or "Gnome" for
+    /// libadwaita-style tabs of equal width that fill the bar
+    #[dynamic(default)]
+    pub fancy_tab_bar_style: FancyTabBarStyle,
+
     #[dynamic(default)]
     pub tab_bar_at_bottom: bool,
 
@@ -2020,6 +2025,13 @@ pub enum VerticalWindowContentAlignment {
     Top,
     Center,
     Bottom,
+}
+
+#[derive(FromDynamic, ToDynamic, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FancyTabBarStyle {
+    #[default]
+    Default,
+    Gnome,
 }
 
 #[derive(FromDynamic, ToDynamic, Clone, Copy, Debug, PartialEq, Eq)]

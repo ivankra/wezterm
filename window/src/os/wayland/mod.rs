@@ -14,4 +14,5 @@ mod data_device;
 mod keyboard;
 mod pointer;
 mod seat;
+mod shadow;
 mod state;

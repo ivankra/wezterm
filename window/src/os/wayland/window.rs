@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::shadow::Shadow;
 use anyhow::{anyhow, bail};
 use async_io::Timer;
 use async_trait::async_trait;
@@ -39,6 +40,7 @@ use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_keyboard::{Event as WlKeyboardEvent, KeyState};
 use wayland_client::protocol::wl_pointer::{ButtonState, WlPointer};
 use wayland_client::protocol::wl_region::WlRegion;
+use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection as WConnection, Dispatch, Proxy, QueueHandle};
 use wayland_egl::{is_available as egl_is_available, WlEglSurface};
@@ -274,6 +276,21 @@ impl WaylandWindow {
             _ => true,
         };
         window_frame.set_hidden(hidden);
+        // Without a frame, draw the shadow GTK draws around its windows
+        let shadow = if decor_mode.is_none() {
+            let wayland_state = &conn.wayland_state.borrow();
+            Shadow::new(
+                &surface,
+                &wayland_state.compositor,
+                &wayland_state.subcompositor,
+                &wayland_state.shm,
+                &qh,
+            )
+            .map_err(|err| log::error!("window shadow: {err:#}"))
+            .ok()
+        } else {
+            None
+        };
         if !hidden {
             window_frame.resize(
                 NonZeroU32::new(dimensions.pixel_width as u32)
@@ -312,6 +329,12 @@ impl WaylandWindow {
             window_state: WindowState::default(),
             last_mouse_coords: Point::new(0, 0),
             mouse_buttons: MouseButtons::NONE,
+            resize_edge: None,
+            drag_from: None,
+            shadow,
+            shadow_allowed: false,
+            tiled: false,
+            focused: false,
 
             modifiers: Modifiers::NONE,
             leds: KeyboardLedStatus::empty(),
@@ -515,6 +538,13 @@ impl WindowOps for WaylandWindow {
         WaylandConnection::with_window_inner(self.0, move |inner| Ok(inner.maximize()));
     }
 
+    fn request_drag_move(&self) {
+        WaylandConnection::with_window_inner(self.0, move |inner| {
+            inner.request_drag_move();
+            Ok(())
+        });
+    }
+
     fn restore(&self) {
         WaylandConnection::with_window_inner(self.0, move |inner| Ok(inner.restore()));
     }
@@ -589,6 +619,17 @@ pub struct WaylandWindowInner {
     window_state: WindowState,
     last_mouse_coords: Point,
     mouse_buttons: MouseButtons,
+    /// Edge under the pointer that resizes the window, when we draw no frame
+    resize_edge: Option<XdgResizeEdge>,
+    /// Where the left press that may drag the window went down
+    drag_from: Option<Point>,
+    /// Drawn when the window has no frame
+    shadow: Option<Shadow>,
+    /// The compositor left decorations to us, and the window is floating
+    shadow_allowed: bool,
+    /// The compositor tiled the window to an edge, and so picked its size
+    tiled: bool,
+    focused: bool,
     modifiers: Modifiers,
     leds: KeyboardLedStatus,
     pub(super) key_repeat: Option<(u32, Arc<Mutex<KeyRepeatState>>)>,
@@ -610,6 +651,29 @@ pub struct WaylandWindowInner {
     wegl_surface: Option<WlEglSurface>,
     gl_state: Option<Rc<glium::backend::Context>>,
     ext_background_effect_surface: Option<ExtBackgroundEffectSurfaceV1>,
+}
+
+/// How far the pointer moves before a press on the title bar drags, as
+/// GTK's default drag threshold, in surface pixels
+const DRAG_THRESHOLD: i32 = 8;
+
+/// Without a frame, the band along the window's edges that resizes it, in
+/// surface (logical) pixels; corners take this much of each edge
+const RESIZE_BORDER: f64 = 6.;
+const RESIZE_CORNER: f64 = 16.;
+
+fn resize_edge_cursor(edge: XdgResizeEdge) -> CursorIcon {
+    match edge {
+        XdgResizeEdge::Top => CursorIcon::NResize,
+        XdgResizeEdge::Bottom => CursorIcon::SResize,
+        XdgResizeEdge::Left => CursorIcon::WResize,
+        XdgResizeEdge::Right => CursorIcon::EResize,
+        XdgResizeEdge::TopLeft => CursorIcon::NwResize,
+        XdgResizeEdge::TopRight => CursorIcon::NeResize,
+        XdgResizeEdge::BottomLeft => CursorIcon::SwResize,
+        XdgResizeEdge::BottomRight => CursorIcon::SeResize,
+        _ => CursorIcon::Default,
+    }
 }
 
 impl WaylandWindowInner {
@@ -724,21 +788,56 @@ impl WaylandWindowInner {
                 self.surface_to_pixels(y as i32) as isize,
             );
             self.last_mouse_coords = coords;
-            let event = MouseEvent {
-                kind: MouseEventKind::Move,
-                coords,
-                screen_coords: ScreenPoint::new(
-                    coords.x + self.dimensions.pixel_width as isize,
-                    coords.y + self.dimensions.pixel_height as isize,
-                ),
-                mouse_buttons: self.mouse_buttons,
-                modifiers: self.modifiers,
-            };
-            self.events.dispatch(WindowEvent::MouseEvent(event));
+            // Over a resize edge, show its cursor and keep the move from the
+            // app, so that it doesn't set a cursor of its own
+            let was_on_edge = self.resize_edge.is_some();
+            self.resize_edge = self.resize_edge_at(x, y);
+            if let Some(edge) = self.resize_edge {
+                self.apply_cursor(Some(resize_edge_cursor(edge)));
+                // To the app, the pointer has left: clear its hover state,
+                // which no Move reaches to update while on the edge
+                if !was_on_edge {
+                    self.events.dispatch(WindowEvent::MouseLeave);
+                }
+            } else {
+                let event = MouseEvent {
+                    kind: MouseEventKind::Move,
+                    coords,
+                    screen_coords: ScreenPoint::new(
+                        coords.x + self.dimensions.pixel_width as isize,
+                        coords.y + self.dimensions.pixel_height as isize,
+                    ),
+                    mouse_buttons: self.mouse_buttons,
+                    modifiers: self.modifiers,
+                };
+                self.events.dispatch(WindowEvent::MouseEvent(event));
+                self.maybe_start_drag_move();
+            }
             self.refresh_frame();
         }
 
         while let Some((button, state)) = PendingMouse::next_button(&pending_mouse) {
+            // A left press on a resize edge resizes the window instead of
+            // reaching the app, and so does its release
+            if button == MousePress::Left {
+                match (state, self.resize_edge) {
+                    (ButtonState::Pressed, Some(edge)) => {
+                        self.start_resize(edge);
+                        continue;
+                    }
+                    // The app didn't see the press: it started a resize or
+                    // a move, which ends in the compositor
+                    (ButtonState::Released, _)
+                        if !self.mouse_buttons.contains(MouseButtons::LEFT) =>
+                    {
+                        continue;
+                    }
+                    (ButtonState::Released, _) => {
+                        self.drag_from = None;
+                    }
+                    _ => {}
+                }
+            }
             let button_mask = match button {
                 MousePress::Left => MouseButtons::LEFT,
                 MousePress::Right => MouseButtons::RIGHT,
@@ -840,6 +939,18 @@ impl WaylandWindowInner {
             self.window_frame.update_state(window_config.state);
             self.window_frame
                 .update_wm_capabilities(window_config.capabilities);
+            self.tiled = window_config.state.intersects(SCTKWindowState::TILED);
+            self.shadow_allowed = window_config.decoration_mode == DecorationMode::Client
+                && !window_config.state.intersects(
+                    SCTKWindowState::MAXIMIZED
+                        | SCTKWindowState::FULLSCREEN
+                        | SCTKWindowState::TILED,
+                );
+            // A sized configure below repaints, and so commits the shadow;
+            // without one, ask for a repaint
+            if pending.configure.is_none() && self.update_shadow() {
+                self.invalidate();
+            }
         }
 
         if let Some((mut w, mut h)) = pending.configure.take() {
@@ -860,7 +971,9 @@ impl WaylandWindowInner {
 
                 if self.window_state.can_resize() {
                     self.window_frame.set_resizable(true);
-                    if let Some(incr) = self.resize_increments {
+                    // A tiled size fills its slot; rounding it down to whole
+                    // cells would leave a gap beside the window
+                    if let Some(incr) = self.resize_increments.filter(|_| !self.tiled) {
                         let min_width = incr.base_width + incr.x;
                         let min_height = incr.base_height + incr.y;
                         let extra_width = (pixel_width - incr.base_width as i32) % incr.x as i32;
@@ -953,6 +1066,7 @@ impl WaylandWindowInner {
                     }
                     self.update_window_background_blur();
                 }
+                self.update_shadow();
                 self.do_paint().unwrap();
             }
         }
@@ -969,6 +1083,14 @@ impl WaylandWindowInner {
     }
 
     fn set_cursor(&mut self, cursor: Option<CursorIcon>) {
+        // The resize edge under the pointer shows its own cursor
+        if self.resize_edge.is_some() {
+            return;
+        }
+        self.apply_cursor(cursor);
+    }
+
+    fn apply_cursor(&mut self, cursor: Option<CursorIcon>) {
         if !PendingMouse::in_window(&self.pending_mouse) {
             return;
         }
@@ -1135,6 +1257,30 @@ impl WaylandWindowInner {
         self.key_repeat.take();
         self.events.dispatch(WindowEvent::FocusChanged(focused));
         self.text_cursor.take();
+        self.focused = focused;
+        // Committed by the repaint that FocusChanged leads to; painting
+        // here would borrow the event queue while it dispatches this.
+        self.update_shadow();
+    }
+
+    /// Shows or hides the shadow; the next commit of the window applies it.
+    /// Returns whether anything changed.
+    fn update_shadow(&mut self) -> bool {
+        let (Some(window), Some(shadow)) = (self.window.as_ref(), self.shadow.as_mut()) else {
+            return false;
+        };
+        if !self.shadow_allowed {
+            return shadow.hide();
+        }
+        let scale = SurfaceUserData::from_wl(window.wl_surface())
+            .surface_data
+            .scale_factor();
+        shadow.show(
+            self.dimensions.pixel_width as i32 / scale,
+            self.dimensions.pixel_height as i32 / scale,
+            scale,
+            self.focused,
+        )
     }
 
     pub(crate) fn appearance_changed(&mut self, appearance: Appearance) {
@@ -1247,6 +1393,111 @@ impl WaylandWindowInner {
             FrameAction::Move => self.window.as_ref().unwrap().move_(seat, serial),
             _ => log::warn!("unhandled FrameAction: {:?}", action),
         }
+    }
+
+    /// The window, seat and serial of the pointer button press under way, for
+    /// the compositor to move or resize the window by: the serial of the
+    /// latest pointer event with one is the press
+    fn with_pointer_press(&self, f: impl FnOnce(&XdgWindow, &WlSeat, u32)) {
+        let conn = WaylandConnection::get().unwrap().wayland();
+        let state = conn.wayland_state.borrow();
+        let (Some(window), Some(pointer)) = (self.window.as_ref(), state.pointer.as_ref()) else {
+            return;
+        };
+        let data = pointer.pointer().data::<PointerUserData>().unwrap();
+        let serial = data.state.lock().unwrap().serial;
+        f(window, data.pdata.seat(), serial);
+    }
+
+    /// The integrated title bar's drag: let the compositor move the window
+    /// once the pointer moves far enough with the button press under way.
+    /// Starting at the press would hand the click to the compositor's grab,
+    /// and with it the double click that maximizes.
+    fn request_drag_move(&mut self) {
+        if self.mouse_buttons.contains(MouseButtons::LEFT) {
+            self.drag_from = Some(self.last_mouse_coords);
+        }
+    }
+
+    fn maybe_start_drag_move(&mut self) {
+        let Some(from) = self.drag_from else {
+            return;
+        };
+        let threshold = self.surface_to_pixels(DRAG_THRESHOLD) as isize;
+        let (dx, dy) = (
+            self.last_mouse_coords.x - from.x,
+            self.last_mouse_coords.y - from.y,
+        );
+        if dx * dx + dy * dy < threshold * threshold {
+            return;
+        }
+        self.drag_from = None;
+        self.with_pointer_press(|window, seat, serial| window.move_(seat, serial));
+        // The compositor's grab takes the release: end the press for the
+        // app now, as X11 does
+        self.mouse_buttons -= MouseButtons::LEFT;
+        let event = MouseEvent {
+            kind: MouseEventKind::Release(MousePress::Left),
+            coords: self.last_mouse_coords,
+            screen_coords: ScreenPoint::new(
+                self.last_mouse_coords.x + self.dimensions.pixel_width as isize,
+                self.last_mouse_coords.y + self.dimensions.pixel_height as isize,
+            ),
+            mouse_buttons: self.mouse_buttons,
+            modifiers: self.modifiers,
+        };
+        self.events.dispatch(WindowEvent::MouseEvent(event));
+    }
+
+    /// The edge of the window at surface coordinates (x, y) that resizes it,
+    /// if any. Only without a frame of ours (window_decorations without
+    /// TITLE, as with INTEGRATED_BUTTONS) but with RESIZE: the compositor
+    /// then draws no borders to resize by, and neither do we.
+    fn resize_edge_at(&self, x: f64, y: f64) -> Option<XdgResizeEdge> {
+        let decorations = self.config.window_decorations;
+        if decorations.contains(WindowDecorations::TITLE)
+            || !decorations.contains(WindowDecorations::RESIZE)
+            || !self.window_state.can_resize()
+        {
+            return None;
+        }
+        let width = self
+            .dimensions
+            .pixels_to_surface(self.dimensions.pixel_width as i32) as f64;
+        let height = self
+            .dimensions
+            .pixels_to_surface(self.dimensions.pixel_height as i32) as f64;
+
+        let (left, right) = (x < RESIZE_BORDER, x >= width - RESIZE_BORDER);
+        let (top, bottom) = (y < RESIZE_BORDER, y >= height - RESIZE_BORDER);
+        let (near_left, near_right) = (x < RESIZE_CORNER, x >= width - RESIZE_CORNER);
+        let (near_top, near_bottom) = (y < RESIZE_CORNER, y >= height - RESIZE_CORNER);
+
+        Some(if (top && near_left) || (left && near_top) {
+            XdgResizeEdge::TopLeft
+        } else if (top && near_right) || (right && near_top) {
+            XdgResizeEdge::TopRight
+        } else if (bottom && near_left) || (left && near_bottom) {
+            XdgResizeEdge::BottomLeft
+        } else if (bottom && near_right) || (right && near_bottom) {
+            XdgResizeEdge::BottomRight
+        } else if top {
+            XdgResizeEdge::Top
+        } else if bottom {
+            XdgResizeEdge::Bottom
+        } else if left {
+            XdgResizeEdge::Left
+        } else if right {
+            XdgResizeEdge::Right
+        } else {
+            return None;
+        })
+    }
+
+    /// Let the compositor resize the window by `edge`, following the pointer
+    /// from the button press that is under way
+    fn start_resize(&mut self, edge: XdgResizeEdge) {
+        self.with_pointer_press(|window, seat, serial| window.resize(seat, serial, edge));
     }
 
     fn maximize(&mut self) {
