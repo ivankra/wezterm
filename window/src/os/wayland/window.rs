@@ -333,6 +333,7 @@ impl WaylandWindow {
             drag_from: None,
             shadow,
             shadow_allowed: false,
+            tiled: false,
             focused: false,
 
             modifiers: Modifiers::NONE,
@@ -626,6 +627,8 @@ pub struct WaylandWindowInner {
     shadow: Option<Shadow>,
     /// The compositor left decorations to us, and the window is floating
     shadow_allowed: bool,
+    /// The compositor tiled the window to an edge, and so picked its size
+    tiled: bool,
     focused: bool,
     modifiers: Modifiers,
     leds: KeyboardLedStatus,
@@ -936,6 +939,7 @@ impl WaylandWindowInner {
             self.window_frame.update_state(window_config.state);
             self.window_frame
                 .update_wm_capabilities(window_config.capabilities);
+            self.tiled = window_config.state.intersects(SCTKWindowState::TILED);
             self.shadow_allowed = window_config.decoration_mode == DecorationMode::Client
                 && !window_config.state.intersects(
                     SCTKWindowState::MAXIMIZED
@@ -967,7 +971,9 @@ impl WaylandWindowInner {
 
                 if self.window_state.can_resize() {
                     self.window_frame.set_resizable(true);
-                    if let Some(incr) = self.resize_increments {
+                    // A tiled size fills its slot; rounding it down to whole
+                    // cells would leave a gap beside the window
+                    if let Some(incr) = self.resize_increments.filter(|_| !self.tiled) {
                         let min_width = incr.base_width + incr.x;
                         let min_height = incr.base_height + incr.y;
                         let extra_width = (pixel_width - incr.base_width as i32) % incr.x as i32;
